@@ -1,0 +1,318 @@
+name: build-loong64
+
+# 把本仓库（@vscode/ripgrep 的 fork）变成 loong64 二进制的提供方。
+#
+# 为什么需要这条流水线：
+#   microsoft/ripgrep-prebuilt 只发布 x64 / arm64 / arm / ppc64le / riscv64 / s390x / ia32，
+#   没有 loongarch64；而 build/prepare-binaries.js 的下载地址是按
+#   https://github.com/<repo>/releases/download/<platform.version>/ripgrep-<version>-<target>.tar.gz
+#   拼出来的。所以只要本仓库自己发一个同命名规则的 Release 资产，并在 platforms.js 里
+#   用 repo 字段把 loong64 的下载来源指回自己，npm 侧就能正常拉取。
+#
+# 一次运行做五件事：
+#   1. 在 deepin crimson-loong64 容器里原生编译 ripgrep（QEMU 模拟）；
+#   2. 上传资产到本仓库 Release，命名严格对齐上游约定；
+#   3. 幂等注入 platforms.js / prepare-binaries.js / binaries.lock.json，并生成
+#      packages/ripgrep-linux-loong64 子包（node build/sync-packages.js）；
+#   4. 用真实的 prepare-binaries.js 回下载一遍做端到端校验（含 sha256）；
+#   5. 把清单变更提交回当前分支。
+#
+# 目标目录名必须是 linux-loong64：packages/ripgrep/lib/index.js 用
+# `${process.platform}-${arch}` 解析，龙芯上的 Node 报 linux + loong64。
+
+on:
+  workflow_dispatch:
+    inputs:
+      rg_tag:
+        description: ripgrep 源码 tag（15.0.0 对应上游 prebuilt v15.0.1；16.0.0 需要 rustc >= 1.96）
+        required: true
+        default: "15.0.0"
+      release_tag:
+        description: 本仓库的发布 tag，同时作为 platforms.js 与 binaries.lock.json 里的 version
+        required: true
+        default: "v15.0.1"
+      commit_changes:
+        description: 把 platforms.js / prepare-binaries.js / lockfile / 平台子包提交回当前分支
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+env:
+  TARGET: loongarch64-unknown-linux-gnu
+  RG_TAG: ${{ inputs.rg_tag }}
+  RELEASE_TAG: ${{ inputs.release_tag }}
+  ASSET_PREFIX: ripgrep
+
+concurrency:
+  group: build-loong64-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: 编译构建 (loong64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+    - name: 检查代码
+      uses: actions/checkout@v4
+
+    - name: 设置 QEMU（loong64 模拟）
+      uses: docker/setup-qemu-action@v4
+
+    - name: 缓存 cargo registry
+      uses: actions/cache@v4
+      with:
+        path: ${{ github.workspace }}/.cargo-home/registry
+        key: cargo-registry-loong64-${{ inputs.rg_tag }}-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          cargo-registry-loong64-${{ inputs.rg_tag }}-
+          cargo-registry-loong64-
+
+    - name: 在 deepin-loong64 容器中编译 ripgrep
+      env:
+        RG_REPO: BurntSushi/ripgrep
+      run: |
+        docker run --platform linux/loong64 \
+          -v "${{ github.workspace }}:/workspace" \
+          -e RG_TAG -e RG_REPO -e RELEASE_TAG -e TARGET -e ASSET_PREFIX \
+          -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+          -w /workspace \
+          linuxdeepin/deepin:crimson-loong64-v1.6.0 \
+          bash -c '
+            set -euo pipefail
+
+            # 缓存目录落在挂载卷上，宿主机侧路径为 ${{ github.workspace }}/.cargo-home
+            export CARGO_HOME=/workspace/.cargo-home
+            export CARGO_TERM_COLOR=never
+            mkdir -p "$CARGO_HOME"
+
+            echo "==== 0. 环境信息 ===="
+            uname -m
+            head -3 /etc/os-release
+            echo "PAGESIZE=$(getconf PAGESIZE)"
+
+            echo "==== 1. 安装构建依赖 ===="
+            sudo apt update
+            sudo apt install -y build-essential pkg-config curl ca-certificates \
+              git cmake xz-utils file binutils
+
+            echo "==== 2. 安装 Rust 工具链 ===="
+            if [ ! -x "$CARGO_HOME/bin/cargo" ]; then
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
+                | sh -s -- -y --profile minimal --default-toolchain stable
+            fi
+            . "$CARGO_HOME/env"
+            rustc -vV
+            cargo -V
+
+            echo "==== 2.5 链接器兼容层 ===="
+            # 新版 rustc 在 *-linux-gnu 目标上会无条件给链接器追加 -Wl,--no-rosegment。
+            # 那是 lld 的选项，deepin crimson 自带的 GNU ld(bfd) 不认识，
+            # 于是第一个 build script（libc）链接时就报 unrecognized option，构建 101 退出。
+            # 用一层 cc 包装器把这枚参数滤掉：它只影响 PT_LOAD 段布局，去掉无副作用。
+            CCWRAP=/usr/local/lib/rg-ccwrap
+            sudo mkdir -p "$CCWRAP"
+            {
+              echo "#!/bin/bash"
+              echo "args=()"
+              echo "for a in \"\$@\"; do"
+              echo "  case \"\$a\" in"
+              echo "    -Wl,--no-rosegment|--no-rosegment) ;;"
+              echo "    *) args+=(\"\$a\") ;;"
+              echo "  esac"
+              echo "done"
+              echo "exec /usr/bin/cc \"\${args[@]}\""
+            } | sudo tee "$CCWRAP/cc" > /dev/null
+            sudo chmod 755 "$CCWRAP/cc"
+            export CC="$CCWRAP/cc"
+            export PATH="$CCWRAP:$PATH"
+            echo "CC=$CC"
+            ld --version | head -1
+            printf "int main(void){return 0;}\n" > /tmp/probe.c
+            cc -Wl,--no-rosegment -o /tmp/probe /tmp/probe.c && /tmp/probe \
+              && echo "链接器兼容层自检通过"
+
+            echo "==== 3. 准备 ripgrep 源码 ===="
+            SRC=/workspace/rg-src
+            rm -rf "$SRC"
+            git clone --depth 1 --branch "$RG_TAG" "https://github.com/${RG_REPO}.git" "$SRC"
+            cd "$SRC"
+            echo "源码提交: $(git rev-parse --short HEAD)"
+
+            echo "==== 4. 编译（release + pcre2，静态编译 pcre2） ===="
+            # PCRE2_SYS_STATIC=1 让 pcre2-sys 编译内置源码，避免链接系统 libpcre2；
+            # GNU 目标不启用 tikv-jemallocator，因此没有 16K 页大小的问题。
+            export PCRE2_SYS_STATIC=1
+            cargo build --release --features pcre2
+
+            BIN=target/release/rg
+            test -x "$BIN"
+
+            echo "==== 5. 验证产物 ===="
+            strip "$BIN" || true
+            file "$BIN"
+            (ldd "$BIN" 2>&1 || true) | head -10
+            "$BIN" --version
+
+            printf "abc-123-xyz\n" > /tmp/sample.txt
+            echo "--- 默认引擎 ---"
+            "$BIN" "123" /tmp/sample.txt
+            echo "--- PCRE2 后行断言 ---"
+            "$BIN" --pcre2 "(?<=abc-)\d+" /tmp/sample.txt
+            echo "--- JSON 输出（编辑器搜索走这条路径） ---"
+            "$BIN" --json "abc" /tmp/sample.txt | head -3
+
+            echo "==== 6. 按上游命名规则打包 ===="
+            # 资产名必须严格等于 prepare-binaries.js 拼出来的
+            # ripgrep-<platform.version>-<target>.tar.gz，且包内只有单个 rg 条目
+            OUT=/workspace/out
+            rm -rf "$OUT"
+            mkdir -p "$OUT/pkg"
+
+            NAME="${ASSET_PREFIX}-${RELEASE_TAG}-${TARGET}"
+            cp "$BIN" "$OUT/pkg/rg"
+            tar czf "$OUT/${NAME}.tar.gz" -C "$OUT/pkg" rg
+            ( cd "$OUT" && sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256" )
+            tar tzf "$OUT/${NAME}.tar.gz"
+
+            {
+              echo "rg_version=${RG_TAG}"
+              echo "release_tag=${RELEASE_TAG}"
+              echo "target=${TARGET}"
+              echo "asset=${NAME}.tar.gz"
+              echo "rustc=$(rustc -vV | head -1)"
+              echo "glibc=$(ldd --version | head -1)"
+              echo "pagesize=$(getconf PAGESIZE)"
+              echo "rg_sha256=$(sha256sum "$BIN" | cut -d" " -f1)"
+              echo "asset_sha256=$(cut -d" " -f1 "$OUT/${NAME}.tar.gz.sha256")"
+            } > "$OUT/build-info.txt"
+
+            # 容器内以 root 写文件，交还属主给 runner
+            chown -R "${HOST_UID}:${HOST_GID}" "$OUT" 2>/dev/null || true
+            chown -R "${HOST_UID}:${HOST_GID}" "$CARGO_HOME" 2>/dev/null || true
+
+            echo "==== 完成 ===="
+            ls -lh "$OUT"
+            cat "$OUT/${NAME}.tar.gz.sha256"
+          '
+
+    - name: 发布 Release 资产
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        set -euo pipefail
+        NAME="${ASSET_PREFIX}-${RELEASE_TAG}-${TARGET}"
+        ASSET="out/${NAME}.tar.gz"
+        test -f "$ASSET"
+
+        if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          echo "release $RELEASE_TAG 已存在，覆盖同名资产"
+        else
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --title "ripgrep loong64 ${RELEASE_TAG}" \
+            --notes "LoongArch64 构建，资产名对齐 microsoft/ripgrep-prebuilt 约定，供本仓库 loong64 平台条目消费。"
+        fi
+        gh release upload "$RELEASE_TAG" "$ASSET" "out/${NAME}.tar.gz.sha256" \
+          --repo "$GITHUB_REPOSITORY" --clobber
+
+    - name: 注入 loong64 平台支持（幂等）
+      run: |
+        set -euo pipefail
+        NAME="${ASSET_PREFIX}-${RELEASE_TAG}-${TARGET}"
+        SHA=$(cut -d" " -f1 "out/${NAME}.tar.gz.sha256")
+        echo "tarball sha256: $SHA"
+
+        node build/loong64.js both \
+          --repo "$GITHUB_REPOSITORY" \
+          --release-tag "$RELEASE_TAG" \
+          --sha256 "$SHA"
+
+        # 依据 platforms.js 生成 packages/ripgrep-linux-loong64 及
+        # packages/ripgrep 的 optionalDependencies
+        node build/sync-packages.js
+
+        echo "--- 变更概览 ---"
+        git --no-pager diff --stat
+        git status --porcelain -- packages | head -20
+
+    - name: 端到端校验（走 npm 侧下载路径）
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        set -euo pipefail
+        # 这一步才是真正证明「@vscode/ripgrep 能在龙芯上装到二进制」：
+        # 它按 platforms.js + binaries.lock.json 从 Release 下载并校验 sha256
+        for i in 1 2 3 4 5; do
+          if node build/prepare-binaries.js --target "$TARGET" --force; then
+            echo "prepare-binaries 校验通过"
+            ls -l "packages/ripgrep-linux-loong64/bin/rg"
+            file "packages/ripgrep-linux-loong64/bin/rg"
+            exit 0
+          fi
+          echo "第 $i 次尝试失败（Release 资产可能还在传播），10 秒后重试"
+          sleep 10
+        done
+        echo "prepare-binaries 校验失败：请检查资产名是否与 lockfile 的 version 一致"
+        exit 1
+
+    - name: 打包 loong64 平台 npm 包
+      run: |
+        set -euo pipefail
+        mkdir -p out/npm
+        cd packages/ripgrep-linux-loong64
+        npm pack --pack-destination "$GITHUB_WORKSPACE/out/npm"
+        ls -lh "$GITHUB_WORKSPACE/out/npm"
+
+    - name: 提交清单变更
+      if: ${{ inputs.commit_changes }}
+      run: |
+        set -euo pipefail
+        if [ -z "$(git status --porcelain -- build binaries.lock.json packages)" ]; then
+          echo "无清单变更，跳过提交"
+          exit 0
+        fi
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        git add build/platforms.js build/prepare-binaries.js binaries.lock.json packages
+        git commit -m "build(loong64): 注册 loongarch64 平台 ${RELEASE_TAG}"
+        git push origin "HEAD:${{ github.ref_name }}"
+
+    - name: 上传构建产物
+      uses: actions/upload-artifact@v4
+      with:
+        name: ripgrep-loong64-${{ inputs.release_tag }}
+        path: |
+          out/*.tar.gz
+          out/*.sha256
+          out/build-info.txt
+          out/npm/*.tgz
+        if-no-files-found: error
+        retention-days: 14
+
+    - name: 写入构建摘要
+      if: always()
+      run: |
+        {
+          echo "### ripgrep loong64 构建结果"
+          echo
+          if [ -f out/build-info.txt ]; then
+            echo "| 字段 | 值 |"
+            echo "| --- | --- |"
+            while IFS="=" read -r k v; do
+              echo "| \`$k\` | \`$v\` |"
+            done < out/build-info.txt
+            echo
+          fi
+          echo "| 项目 | 值 |"
+          echo "| --- | --- |"
+          echo "| 发布 tag | \`${RELEASE_TAG}\` |"
+          echo "| 平台子包 | \`@vscode/ripgrep-linux-loong64\` |"
+          echo
+          echo '```'
+          git --no-pager diff --stat -- build binaries.lock.json packages 2>/dev/null || true
+          ls -lh out 2>/dev/null || echo "（无产物）"
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
